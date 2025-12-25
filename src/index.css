@@ -1,0 +1,27 @@
+/* index.css — reset layout สำหรับ React Flow */
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: #fafafa;
+  font-family: system-ui, Avenir, Helvetica, Arial, sans-serif;
+}
+
+/* ยกเลิก style จาก vite default ที่ขัดกับ ReactFlow */
+:root {
+  background: #fafafa;
+  color: #222;
+}
+
+/* ทำให้ handle ทั้งระบบใหญ่ขึ้น (ครอบคลุมทุก node) */
+.react-flow__handle {
+  width: 18px !important;
+  height: 18px !important;
+  border-width: 2px !important;
+}

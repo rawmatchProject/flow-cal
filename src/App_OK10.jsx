@@ -1,0 +1,1830 @@
+// App.jsx — Refactored: focus kept on current input in PropertiesPanel
+// - Extracted a reusable focus keeper hook (useFocusKeeper)
+// - Centralized event stoppers to prevent React Flow from stealing focus
+// - Tidied constants/utilities; removed unused code; fixed duplicate data-fid
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import ReactFlow, {
+  Background,
+  Controls,
+  MiniMap,
+  addEdge,
+  useEdgesState,
+  useNodesState,
+  Handle,
+  Position,
+} from "reactflow";
+import "reactflow/dist/style.css";
+// import { useReactFlow, ReactFlowProvider } from "reactflow";
+import { ReactFlowProvider } from "reactflow";
+
+
+/**************************** Utilities & Constants ***************************/
+// จำกัดจำนวนคอนเน็กเตอร์สูงสุดต่อขอบ
+const MAX_CONNECTORS_PER_SIDE = 10;
+
+
+const GROUP_HUES = {
+  common: 220,
+  sprinklers: 200,
+  pipes: 140,
+  fittings: 270,
+  valves: 30,
+  accessories: 50,
+  dummy: 310,                // ✅ ใหม่: สีสำหรับกลุ่ม Dummy (โทนชมพู-ม่วง)
+};
+
+const groupOfKind = (kind = "") => {
+  const k = kind.toLowerCase();
+  if (k.startsWith("inject") || k.startsWith("debug")) return "common";
+  if (k.startsWith("sprinkler")) return "sprinklers";
+  if (k.startsWith("pipe")) return "pipes";
+  if (k.startsWith("elbow") || k.startsWith("tee") || k.startsWith("reducer"))
+    return "fittings";
+  if (k.startsWith("valve") || k.startsWith("check")) return "valves";
+  if (k.startsWith("filter") || k.startsWith("flow") || k.startsWith("pressure"))
+    return "accessories";
+  if (k === "hl" || k.startsWith("dummy")) return "dummy";  // ✅ ใหม่: จัด H0 เข้า Dummy
+  return "common";
+};
+
+
+
+const hashStr = (s = "") => {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return h;
+};
+
+const colorFor = (kind, label) => {
+  const hue = GROUP_HUES[groupOfKind(kind)] ?? 220;
+  const h = hashStr(String(label || kind));
+  const s = 70 + (h % 12);
+  const lBG = 92 - (h % 10);
+  const lBD = 45 + (h % 10);
+  return { bg: `hsl(${hue} ${s}% ${lBG}%)`, border: `hsl(${hue} ${s}% ${lBD}%)` };
+};
+
+const makeHandleLeft = (color) => ({
+  width: 20,
+  height: 20,
+  borderRadius: "50%",
+  background: "#fff",
+  border: `3px solid ${color}`,
+  boxShadow: "0 0 0 4px rgba(0,0,0,0.12)",
+  left: -10,
+});
+const makeHandleRight = (color) => ({
+  width: 20,
+  height: 20,
+  borderRadius: "50%",
+  background: "#fff",
+  border: `3px solid ${color}`,
+  boxShadow: "0 0 0 4px rgba(0,0,0,0.12)",
+  right: -10,
+});
+
+const DEFAULTS = {
+  sprinkler360: { flow_lph: 600, pressure_bar: 1.5, pipe_mm: 25, H0: 0, delta_Hsp: 0 },
+  sprinkler180: { flow_lph: 600, pressure_bar: 1.5, pipe_mm: 25, H0: 0, delta_Hsp: 0 },
+  pipePVC: { pipe_mm: 24, L_m: 1, C: 150, pressure_bar: 1.5, F_i:0, H_mj:0, delta_Hsp:0 },
+  pipePE: { pipe_mm: 25, L_m: 1, C: 140 },
+  inject: { topic: "/buu/iot/test", payload: "hello" },
+  HL: { diff_rate: 10, H0: 0, Hsp: 0, H_mj:0 },    // ✅ ใหม่: ค่า default ของโหนด H0
+};
+
+
+
+const GROUPS = [
+  {
+    key: "common",
+    title: "Common",
+    color: "#64748b",
+    items: [
+      { kind: "inject", label: "Inject" },
+      { kind: "debug", label: "Debug" },
+    ],
+  },
+  {
+    key: "sprinklers",
+    title: "Sprinklers",
+    color: "#38bdf8",
+    items: [
+      { kind: "sprinkler360", label: "Sprinkler 360°" },
+      { kind: "sprinkler180", label: "Sprinkler 180°" },
+      { kind: "sprinklerMicro", label: "Micro Sprinkler" },
+    ],
+  },
+  {
+    key: "pipes",
+    title: "Pipes",
+    color: "#22c55e",
+    items: [
+      { kind: "pipePVC", label: "PVC Pipe" },
+      { kind: "pipe32", label: 'PVC Ø32 (1¼")' },
+      { kind: "pipePE", label: "PE Pipe" },
+    ],
+  },
+  {
+    key: "valves",
+    title: "Valves",
+    color: "#fb923c",
+    items: [
+      { kind: "valve25", label: "Valve DN25" },
+      { kind: "valve40", label: "Valve DN40" },
+      { kind: "checkValve", label: "Check Valve" },
+    ],
+  },
+  {
+    key: "dummy",
+    title: "Dummy",
+    color: "#a855f7",                // ✅ สีจุดนำหน้ากลุ่ม (ต่างจากกลุ่มอื่นชัดเจน)
+    items: [
+      { kind: "HL", label: "HL" },   // ✅ ไอเท็มใหม่ ลากวางได้
+    ],
+  },
+
+];
+
+const stopAll = (e) => e.stopPropagation();
+const num = (v, fallback = 0) => {
+  const x = typeof v === "string" ? v.trim() : v;
+  const n = x === "" || x === null || x === undefined ? NaN : Number(x);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+/******************************* Custom Nodes *********************************/
+function DeviceNode({ id, data, selected }) {
+  const { bg, border } = colorFor(data.kind, data.label);
+  const emoji = data.emoji || "🔹";
+
+  const kind = String(data.kind || "");
+  const isPipePVC = data.kind === "pipePVC";
+  const isSprinkler = kind.toLowerCase().startsWith("sprinkler");
+  const isHL = String(data.kind || "").toLowerCase() === "hl";
+
+
+  // defaults (สำหรับ sprinkler)
+  const defaults = (typeof DEFAULTS !== "undefined" && DEFAULTS[data.kind]) ? DEFAULTS[data.kind] : {};
+  const flow_lph = Number.isFinite(+data.flow_lph) ? +data.flow_lph : Number(defaults.flow_lph ?? NaN);
+  const pressure_bar = Number.isFinite(+data.pressure_bar) ? +data.pressure_bar : Number(defaults.pressure_bar ?? NaN);
+  const pipe_mm = Number.isFinite(+data.pipe_mm) ? +data.pipe_mm : Number(defaults.pipe_mm ?? NaN);
+  const flow_lpm = Number.isFinite(flow_lph) ? flow_lph / 60 : NaN;
+  const v_ms = Number.isFinite(+data?._calc?.v_ms) ? +data._calc.v_ms : NaN;
+  const hf_m = Number.isFinite(+data?._calc?.hf_m) ? +data._calc.hf_m : NaN;
+  // const isPipePVC = String(data.kind || "").toLowerCase() === "pipepvc";
+
+// ✅ อ่านค่า delta_Hsp
+  const delta_Hsp = Number.isFinite(+data?.delta_Hsp) ? +data.delta_Hsp : NaN;
+
+ 
+  // อ่านค่า (ถ้าไม่มีให้เป็น NaN เพื่อตัดการแสดงผล)
+  const H0val = Number.isFinite(+data?.H0)  ? +data.H0  : NaN;
+  const Hsp   = Number.isFinite(+data?.Hsp) ? +data.Hsp : NaN;
+
+
+
+  // connectors: [{ id, pos: 'top'|'bottom', x: <0..100> }]
+  const connectors = isPipePVC && Array.isArray(data.connectors) ? data.connectors : [];
+  const canAdd = isPipePVC && typeof data.onAddConnectorTopBottom === "function";
+  const canRemove = isPipePVC && typeof data.onRemoveConnectorTopBottom === "function";
+
+  const topCount    = connectors.filter(c => c.pos === "top").length;
+  const bottomCount = connectors.filter(c => c.pos === "bottom").length;
+
+  // สไตล์สี่เหลี่ยมของ handle บน/ล่าง
+  const squareHandleStyle = {
+    width: 12, height: 12,
+    borderRadius: 3,
+    background: "#fff",
+    border: `2px solid ${border}`,
+  };
+
+
+return (
+  <div
+    style={{
+      position: "relative",
+      background: bg,
+      border: `${selected ? 3 : 2}px solid ${border}`,
+      borderRadius: 16,
+      padding: "12px 14px",
+      minWidth: 220,
+      boxShadow: selected
+        ? "0 0 0 3px rgba(37, 99, 235, 0.25)"
+        : "0 1px 3px rgba(0,0,0,.08)",
+    }}
+  >
+    {/* คง input (target) ซ้ายไว้เหมือนเดิม */}
+    <Handle
+      id="in"
+      type="target"
+      position={Position.Left}
+      style={makeHandleLeft(border)}
+    />
+
+    {/* เอา output (source) ออกสำหรับ H0 */}
+    {!isHL && (
+      <Handle
+        id="out"
+        type="source"
+        position={Position.Right}
+        style={makeHandleRight(border)}
+      />
+    )}
+
+    {/* ส่วนหัวการ์ด */}
+    <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+      <div style={{ fontSize: 18 }}>{emoji}</div>
+      <div>
+        <div
+          style={{
+            fontSize: 12,
+            fontWeight: 700,
+            opacity: 0.65,
+          }}
+        >
+          {(data.kind || "NODE").toUpperCase()}
+        </div>
+        <div
+          style={{
+            fontSize: 16,
+            fontWeight: selected ? 900 : 800,
+          }}
+        >
+          {data.label || "Untitled"}
+        </div>
+      </div>
+    </div>
+
+    {/* Badge สำหรับ sprinkler */}
+    {isSprinkler && (
+      <div
+        style={{
+          marginTop: 8,
+          display: "flex",
+          gap: 6,
+          flexWrap: "wrap",
+        }}
+      >
+        {Number.isFinite(flow_lph) && (
+          <Badge label="Q" value={flow_lph} unit="L/h" />
+        )}
+        {/* {Number.isFinite(flow_lpm) && (
+          <Badge
+            label="(≈)"
+            value={flow_lpm.toFixed(1)}
+            unit="L/min"
+          />
+        )} */}
+        {Number.isFinite(pressure_bar) && (
+          <Badge
+            label="P"
+            value={pressure_bar}
+            unit="bar"
+          />
+        )}
+        {Number.isFinite(pressure_bar) && (
+          <Badge label="Hsp" value={Hsp.toFixed(3)} unit="m.wc"/>  
+        )}
+      </div>
+    )}
+
+    {/* Badge สำหรับ pipePVC */}
+    {isPipePVC && (
+      <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+        {/* แถวที่ 1: Q / P */}
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {Number.isFinite(flow_lph) && (
+            <Badge label="Q" value={flow_lph.toFixed(0)} unit="L/h" />
+          )}
+
+          {Number.isFinite(v_ms) && (
+            <Badge label="v" value={v_ms.toFixed(3)} unit="m/s" title="Velocity" />
+          )}
+                    {Number.isFinite(hf_m) && (
+            <Badge label="hf" value={hf_m.toFixed(3)} unit="m.wc" title="head loss" />
+          )}
+        </div>
+        {/* แถวที่ 2: D / L / C / v / hf / ΔHsp */}
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {Number.isFinite(data.H_mj) && (
+            <Badge
+              label="ΔHᵢ"
+              value={data.H_mj.toFixed(3)}
+              unit="m"
+              title="Head loss adjusted by Christiansen factor"
+            />
+          )}
+
+          {/* ✅ ใหม่: delta_Hsp */}
+          {Number.isFinite(delta_Hsp) && (
+            <Badge label="ΔHsp" value={delta_Hsp.toFixed(3)} unit="m" title="Setpoint head delta" />
+          )}
+          {Number.isFinite(pressure_bar) && (
+            <Badge label="P" value={pressure_bar.toFixed(3)} unit="bar" />
+          )}
+        </div>
+ 
+        {/* แถวที่ 3: D / L / C / v / hf / ΔHsp */}
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {Number.isFinite(pipe_mm) && (
+            <Badge label="D" value={pipe_mm.toFixed(0)} unit="mm" />
+          )}
+          {Number.isFinite(data.L_m) && (
+            <Badge label="L" value={data.L_m.toFixed(1)} unit="m" />
+          )}
+          {Number.isFinite(data.C) && (
+            <Badge label="C" value={data.C.toFixed(0)} />
+          )}
+        </div>
+      </div>
+    )}
+
+
+    {/* Badge สำหรับ HL */}
+    {isHL && (
+      
+      // <div style={{marginTop: 8, display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+        {/* แถวที่ 1: H0 / Hsp */}
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}> 
+          {Number.isFinite(H0val) && (
+            <Badge label="H0" value={H0val.toFixed(3)} unit="m.wc"/>  
+          )}
+          {Number.isFinite(Hsp) && (
+            <Badge label="ΔHsp" value={Hsp.toFixed(3)} unit="m.wc"/>   
+          )}
+        </div>
+        {/* แถวที่ 2: P0 / Psp */}
+        {/* <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>  */}
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>  
+          {Number.isFinite(H0val) && (
+            <Badge label="P0" value={(H0val/10.0).toFixed(3)} unit="bar"/> //จริงๆ ต้องหารด้วย 10.197  
+          )}
+          {Number.isFinite(Hsp) && (
+            <Badge label="Psp" value={(Hsp/10.0).toFixed(3)} unit="bar"/> //จริงๆ ต้องหารด้วย 10.197  
+          )}
+        </div>
+      </div>
+      
+    )}
+
+
+    {/* แสดง connectors บน/ล่าง ของ pipePVC (สี่เหลี่ยม, เรียงตาม x %) */}
+    {isPipePVC &&
+      connectors.map((c) => {
+        const leftPct = `${Math.max(
+          0,
+          Math.min(100, c.x ?? 8)
+        )}%`;
+
+        // แบบ B: ด้านบน = source เท่านั้น (เริ่มลากได้ แต่ไม่รับสายเข้า)
+        if (c.pos === "top") {
+          return (
+            <Handle
+              key={c.id}
+              id={c.id}
+              type="source"
+              position={Position.Top}
+              style={{
+                ...squareHandleStyle,
+                left: leftPct,
+                transform: "translateX(-50%)",
+              }}
+            />
+          );
+        }
+
+        // ด้านล่าง: source เช่นเดิม
+        return (
+          <Handle
+            key={c.id}
+            id={c.id}
+            type="source"
+            position={Position.Bottom}
+            style={{
+              ...squareHandleStyle,
+              left: leftPct,
+              transform: "translateX(-50%)",
+            }}
+          />
+        );
+      })}
+
+    {/* ปุ่ม (+) ซ้ายสุดบน/ล่าง — ปิดการกดเมื่อแตะลิมิต */}
+    {isPipePVC && canAdd && (
+      <>
+        {/* Add top */}
+        <button
+          onClick={(e) => { e.stopPropagation(); data.onAddConnectorTopBottom(id, "top"); }}
+          title={topCount >= MAX_CONNECTORS_PER_SIDE ? "ถึงลิมิตแล้ว" : "Add top connector"}
+          disabled={topCount >= MAX_CONNECTORS_PER_SIDE}
+          style={{
+            position: "absolute",
+            top: -12, left: -12,
+            width: 22, height: 22, borderRadius: 11,
+            border: `1px solid ${border}`,
+            background: topCount >= MAX_CONNECTORS_PER_SIDE ? "#f1f5f9" : "#fff",
+            cursor: topCount >= MAX_CONNECTORS_PER_SIDE ? "not-allowed" : "pointer",
+            fontSize: 14, lineHeight: "20px", opacity: topCount >= MAX_CONNECTORS_PER_SIDE ? 0.6 : 1
+          }}
+        >+</button>
+
+        {/* Add bottom */}
+        <button
+          onClick={(e) => { e.stopPropagation(); data.onAddConnectorTopBottom(id, "bottom"); }}
+          title={bottomCount >= MAX_CONNECTORS_PER_SIDE ? "ถึงลิมิตแล้ว" : "Add bottom connector"}
+          disabled={bottomCount >= MAX_CONNECTORS_PER_SIDE}
+          style={{
+            position: "absolute",
+            bottom: -12, left: -12,
+            width: 22, height: 22, borderRadius: 11,
+            border: `1px solid ${border}`,
+            background: bottomCount >= MAX_CONNECTORS_PER_SIDE ? "#f1f5f9" : "#fff",
+            cursor: bottomCount >= MAX_CONNECTORS_PER_SIDE ? "not-allowed" : "pointer",
+            fontSize: 14, lineHeight: "20px", opacity: bottomCount >= MAX_CONNECTORS_PER_SIDE ? 0.6 : 1
+          }}
+        >+</button>
+      </>
+    )}
+
+    {/* ปุ่ม (−) ขวาสุดบน/ล่าง — ยืนยันก่อนลบอยู่ใน handler แล้ว */}
+    {isPipePVC && canRemove && (
+      <>
+        {/* Remove top */}
+        <button
+          onClick={(e) => { e.stopPropagation(); data.onRemoveConnectorTopBottom(id, "top"); }}
+          title="Remove last top connector"
+          disabled={topCount === 0}
+          style={{
+            position: "absolute",
+            top: -12, right: -12,
+            width: 22, height: 22, borderRadius: 11,
+            border: `1px solid ${border}`,
+            background: topCount ? "#fff" : "#f1f5f9",
+            cursor: topCount ? "pointer" : "not-allowed",
+            fontSize: 14, lineHeight: "20px", opacity: topCount ? 1 : 0.6
+          }}
+        >-</button>
+
+        {/* Remove bottom */}
+        <button
+          onClick={(e) => { e.stopPropagation(); data.onRemoveConnectorTopBottom(id, "bottom"); }}
+          title="Remove last bottom connector"
+          disabled={bottomCount === 0}
+          style={{
+            position: "absolute",
+            bottom: -12, right: -12,
+            width: 22, height: 22, borderRadius: 11,
+            border: `1px solid ${border}`,
+            background: bottomCount ? "#fff" : "#f1f5f9",
+            cursor: bottomCount ? "pointer" : "not-allowed",
+            fontSize: 14, lineHeight: "20px", opacity: bottomCount ? 1 : 0.6
+          }}
+        >-</button>
+      </>
+    )}
+
+  </div>
+);
+
+}
+
+
+
+
+
+function DebugNode({ data, selected }) {
+  const { bg, border } = colorFor(data.kind, data.label);
+  const emoji = data.emoji || "🐞";
+  return (
+    <div
+      style={{
+        background: bg,
+        border: `${selected ? 3 : 2}px solid ${border}`,
+        borderRadius: 16,
+        padding: "12px 14px",
+        minWidth: 180,
+        boxShadow: selected ? "0 0 0 3px rgba(37, 99, 235, 0.25)" : "0 1px 3px rgba(0,0,0,.08)",
+      }}
+    >
+      {/* Only input (target) handle; no output handle */}
+      <Handle id="in" type="target" position={Position.Left} style={makeHandleLeft(border)} />
+      <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+        <div style={{ fontSize: 18 }}>{emoji}</div>
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.65 }}>
+            {(data.kind || "DEBUG").toUpperCase()}
+          </div>
+          <div style={{ fontSize: 16, fontWeight: 800 }}>{data.label || "Debug"}</div>
+        </div>
+      </div>
+      {/* No source handle here */}
+    </div>
+  );
+}
+function InjectNode({ id, data, selected }) {
+  const { bg, border } = colorFor(data.kind, data.label);
+  const emoji = data.emoji || "⚡";
+  const trigger = () => data?.onTrigger && data.onTrigger(id, data.topic ?? "", data.payload ?? "");
+  return (
+    <div
+      style={{
+        background: bg,
+        border: `${selected ? 3 : 2}px solid ${border}`,
+        borderRadius: 16,
+        padding: "12px 14px",
+        minWidth: 220,
+        boxShadow: selected ? "0 0 0 3px rgba(37, 99, 235, 0.25)" : "0 1px 3px rgba(0,0,0,.08)",
+      }}
+    >
+      {/* Output only */}
+      <Handle id="out" type="source" position={Position.Right} style={makeHandleRight(border)} />
+      <div style={{ display: "flex", gap: 8, alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+          <div style={{ fontSize: 18 }}>{emoji}</div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.65 }}>
+              {(data.kind || "INJECT").toUpperCase()}
+            </div>
+            <div style={{ fontSize: 16, fontWeight: selected ? 900 : 800 }}>{data.label || "Inject"}</div>
+          </div>
+        </div>
+        <button onClick={trigger} style={{ padding: "6px 10px", border: `1px solid ${border}`, borderRadius: 8, background: "#fff", cursor: "pointer" }}>
+          Trigger
+        </button>
+      </div>
+      <div style={{ marginTop: 8, fontSize: 12 }}>
+        <div><strong>topic</strong>: <code>{data.topic ?? ""}</code></div>
+        <div><strong>payload</strong>: <code>{String(data.payload ?? "")}</code></div>
+      </div>
+    </div>
+  );
+}
+const nodeTypes = { device: DeviceNode, debug: DebugNode, inject: InjectNode };
+
+/**************************** Focus Keeper Hook *******************************/
+/**
+ * Keeps focus on the exact input the user is interacting with across re-renders.
+ * Usage in PropertiesPanel inputs/selects:
+ *  - data-fid="unique-id"
+ *  - ref={bindFieldRef("unique-id")}
+ *  - onFocusCapture={onFocusCaptureField}
+ *  - onInput={onInputCaptureField}
+ */
+function useFocusKeeper(deps = []) {
+  const [focusedFID, setFocusedFID] = useState(null);
+  const caretRef = useRef({ fid: null, start: null, end: null });
+  const fieldRefs = useRef(new Map()); // fid -> element
+
+  const bindFieldRef = useCallback((fid) => (el) => {
+    if (el) fieldRefs.current.set(fid, el);
+    else fieldRefs.current.delete(fid);
+  }, []);
+
+  const onFocusCaptureField = useCallback((e) => {
+    const fid = e.target.dataset.fid || null;
+    setFocusedFID(fid);
+    try {
+      caretRef.current = {
+        fid,
+        start: e.target.selectionStart ?? null,
+        end: e.target.selectionEnd ?? null,
+      };
+    } catch {}
+  }, []);
+
+  const onInputCaptureField = useCallback((e) => {
+    const fid = e.target.dataset.fid || null;
+    try {
+      caretRef.current = {
+        fid,
+        start: e.target.selectionStart ?? null,
+        end: e.target.selectionEnd ?? null,
+      };
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    const fid = caretRef.current?.fid || focusedFID;
+    if (!fid) return;
+    const el = fieldRefs.current.get(fid);
+    if (!el || document.activeElement === el) return;
+
+    requestAnimationFrame(() => {
+      if (!el.isConnected) return;
+      el.focus({ preventScroll: true });
+      if (
+        typeof el.setSelectionRange === "function" &&
+        caretRef.current?.fid === fid &&
+        Number.isInteger(caretRef.current.start) &&
+        Number.isInteger(caretRef.current.end)
+      ) {
+        try {
+          el.setSelectionRange(caretRef.current.start, caretRef.current.end);
+        } catch {}
+      }
+    });
+  }, deps); // rerun when panel re-renders
+
+  return { bindFieldRef, onFocusCaptureField, onInputCaptureField };
+}
+
+/******************************* Sidebar *************************************/
+function Sidebar() {
+  return (
+    <div style={{ width: 240, borderRight: "1px solid #e5e7eb", padding: 10, background: "#fff", overflowY: "auto" }}>
+      <h3 style={{ marginBottom: 8, fontWeight: 800 }}>Palette</h3>
+      {GROUPS.map((g) => (
+        <div key={g.key} style={{ marginBottom: 10 }}>
+          <div style={{ fontWeight: 700, fontSize: 12, margin: "6px 0" }}>
+            <span style={{ display: "inline-block", width: 8, height: 8, background: g.color, borderRadius: 999, marginRight: 6 }} />
+            {g.title}
+          </div>
+          <div style={{ display: "grid", gap: 6 }}>
+            {g.items.map((it, idx) => {
+              const c = colorFor(it.kind, it.label);
+              return (
+                <div
+                  key={`${g.key}-${idx}`}
+                  draggable
+                  onDragStart={(e) => e.dataTransfer.setData("application/reactflow", JSON.stringify(it))}
+                  style={{ padding: "8px 10px", border: `2px solid ${c.border}`, borderLeft: `6px solid ${c.border}`,
+                           borderRadius: 10, background: c.bg, cursor: "grab", userSelect: "none" }}
+                >
+                  <strong>{it.label}</strong>
+                  <div style={{ fontSize: 11, opacity: 0.6 }}>{it.kind}</div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**************************** Debug / Properties *****************************/
+function DebugPanel({ debugLog, onClear, prettyJSON = true, onTogglePretty }) {
+  const [pretty, setPretty] = useState(true); // true = JSON สวย, false = ย่อ (raw)
+  return (
+    <div style={{ height: "100%", padding: 10, background: "#fff", overflowY: "auto" }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+        <h3 style={{ margin: 0, fontWeight: 800 }}>Debug Panel</h3>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            onClick={(e) => { e.stopPropagation(); onTogglePretty && onTogglePretty(); }}
+            style={{ fontSize: 12, padding: '4px 8px', border: '1px solid #e5e7eb', borderRadius: 6, background: '#f8fafc', cursor: 'pointer' }}
+            title="Toggle Pretty/Raw JSON"
+          >
+            {prettyJSON ? 'Pretty' : 'Raw'}
+          </button>
+          <button
+            onClick={(e) => { e.stopPropagation(); onClear && onClear(); }}
+            style={{ fontSize: 12, padding: '4px 8px', border: '1px solid #e5e7eb', borderRadius: 6, background: '#f8fafc', cursor: 'pointer' }}
+            title="Clear messages"
+          >
+            Clear
+          </button>
+        </div>
+      </div>
+
+      {debugLog.map((item, i) => {
+        // รองรับทั้งรูปแบบสตริงเก่า และรูปแบบใหม่ { ts, entry }
+        const isLegacyString = typeof item === 'string';
+        const record = isLegacyString ? { ts: Date.now(), entry: item } : item;
+        const time = new Date(record.ts).toLocaleTimeString();
+        const isObj = record && typeof record.entry === 'object' && record.entry !== null;
+
+        // สร้างสตริง JSON ตามโหมด
+        const jsonStr = isObj
+          ? JSON.stringify(record.entry, null, prettyJSON ? 2 : 0)
+          : String(record.entry);
+
+        return (
+          <div key={i} style={{ marginBottom: 8 }}>
+            <div style={{ fontSize: 11, opacity: 0.6, fontFamily: 'monospace' }}>[{time}]</div>
+            {isObj ? (
+              prettyJSON ? (
+                <pre style={{
+                  fontSize: 12, fontFamily: 'monospace',
+                  background: '#f1f5f9', padding: 8, borderRadius: 6,
+                  overflow: 'auto', maxHeight: 180
+                }}>
+{jsonStr}
+                </pre>
+              ) : (
+                <div style={{
+                  fontSize: 12, fontFamily: 'monospace',
+                  background: '#f8fafc', padding: 6, borderRadius: 6,
+                  whiteSpace: 'nowrap', overflowX: 'auto'
+                }}>
+                  {jsonStr}
+                </div>
+              )
+            ) : (
+              <div style={{ fontSize: 12, fontFamily: 'monospace', opacity: 0.9 }}>{jsonStr}</div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+
+function PropertiesPanel(props) {
+  const { node, setNodes, debugLog, depsForFocus, duplicateNode } = props;
+  const color = colorFor(node?.data.kind, node?.data.label);
+  const { bindFieldRef, onFocusCaptureField, onInputCaptureField } = useFocusKeeper(depsForFocus);
+
+  if (!node) return (
+    <div style={{ height: '100%', padding: 12, background: '#fff', overflowY: 'auto' }}>
+      <h3 style={{ fontWeight: 800, margin: 0, marginBottom: 8 }}>Properties</h3>
+      <div style={{ fontSize: 12, opacity: 0.7 }}>Select a node to edit its properties.</div>
+    </div>
+  );
+
+  const updateData = (field, val) => {
+    setNodes((nds) => nds.map((n) => (n.id === node.id ? { ...n, data: { ...n.data, [field]: val } } : n)));
+  };
+
+  return (
+    <div style={{ height: '100%', padding: 12, background: '#fff', overflowY: 'auto' }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+        <h3 style={{ fontWeight: 800, margin: 0 }}>Properties</h3>
+        {node && (
+          <button
+            onClick={(e) => { e.stopPropagation(); duplicateNode(node.id); }}
+            style={{ fontSize: 12, padding: "4px 8px", border: "1px solid #e5e7eb", borderRadius: 6, background: "#f8fafc", cursor: "pointer" }}
+            title="Duplicate node (Ctrl+D)"
+          >
+            Duplicate
+          </button>
+        )}
+      </div>
+      <div style={{ fontSize: 12, opacity: 0.8, marginBottom: 10 }}>Node ID: {node.id}</div>
+
+      {/* Label */}
+      <label style={{ fontSize: 12 }}>Label</label>
+      <input
+        type="text"
+        value={node.data.label ?? ""}
+        onChange={(e) => updateData("label", e.target.value)}
+        onPointerDownCapture={stopAll}
+        onKeyDown={stopAll}
+        onFocusCapture={onFocusCaptureField}
+        onInput={onInputCaptureField}
+        data-fid="common-label"
+        ref={bindFieldRef("common-label")}
+        style={{ width: "100%", padding: 6, marginBottom: 10, border: `1px solid ${color.border}`, borderRadius: 8 }}
+      />
+
+      {/* Kind (read-only) */}
+      <label style={{ fontSize: 12 }}>Kind</label>
+      <input
+        type="text"
+        readOnly
+        value={node.data.kind ?? ""}
+        style={{ width: "100%", padding: 6, marginBottom: 14, border: `1px solid ${color.border}`, borderRadius: 8, background: "#f9fafb" }}
+      />
+
+      {/* ===== Sprinkler 360° ===== */}
+      {node.data.kind === "sprinkler360" && (
+        <>
+          <label style={{ fontSize: 12 }}>อัตราการไหล (L/h)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.flow_lph ?? ""}
+            onChange={(e) => updateData("flow_lph", num(e.target.value, 0))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onWheel={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="spr360-flow_lph"
+            ref={bindFieldRef("spr360-flow_lph")}
+            style={{ width: "100%", padding: 6, marginBottom: 10, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+
+          <label style={{ fontSize: 12 }}>แรงดัน (bar)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.pressure_bar ?? ""}
+            onChange={(e) => updateData("pressure_bar", num(e.target.value, 0))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onWheel={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="spr360-pressure_bar"
+            ref={bindFieldRef("spr360-pressure_bar")}
+            style={{ width: "100%", padding: 6, marginBottom: 10, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+
+          <label style={{ fontSize: 12 }}>ขนาดท่อ (mm)</label>
+          <select
+            value={node.data.pipe_mm ?? 20}
+            onChange={(e) => updateData("pipe_mm", num(e.target.value, 20))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onWheel={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="spr360-pipe_mm"
+            ref={bindFieldRef("spr360-pipe_mm")}
+            style={{ width: "100%", padding: 6, marginBottom: 14, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          >
+            <option value={20}>4หุน</option>
+            <option value={25}>6หุน</option>
+          </select>
+        </>
+      )}
+
+      {/* ===== Sprinkler 180° ===== */}
+      {node.data.kind === "sprinkler180" && (
+        <>
+          <label style={{ fontSize: 12 }}>อัตราการไหล (L/h)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.flow_lph ?? ""}
+            onChange={(e) => updateData("flow_lph", num(e.target.value, 0))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onWheel={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="spr180-flow_lph"
+            ref={bindFieldRef("spr180-flow_lph")}
+            style={{ width: "100%", padding: 6, marginBottom: 10, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+
+          <label style={{ fontSize: 12 }}>แรงดัน (bar)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.pressure_bar ?? ""}
+            onChange={(e) => updateData("pressure_bar", num(e.target.value, 0))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onWheel={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="spr180-pressure_bar"
+            ref={bindFieldRef("spr180-pressure_bar")}
+            style={{ width: "100%", padding: 6, marginBottom: 10, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+
+          <label style={{ fontSize: 12 }}>ขนาดท่อ (mm)</label>
+          <select
+            value={node.data.pipe_mm ?? 20}
+            onChange={(e) => updateData("pipe_mm", num(e.target.value, 20))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onWheel={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="spr180-pipe_mm"
+            ref={bindFieldRef("spr180-pipe_mm")}
+            style={{ width: "100%", padding: 6, marginBottom: 14, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          >
+            <option value={20}>4หุน</option>
+            <option value={25}>6หุน</option>
+          </select>
+        </>
+      )}
+
+      {/* ===== PVC Pipe (pipePVC) ===== */}
+      {node.data.kind === "pipePVC" && (
+        <>
+          <label style={{ fontSize: 12 }}>ขนาดท่อ (mm)</label>
+          <select
+            value={node.data.pipe_mm ?? 20}
+            onChange={(e) => updateData("pipe_mm", num(e.target.value, 20))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="pvc-pipe_mm"
+            ref={bindFieldRef("pvc-pipe_mm")}
+            style={{ width: "100%", padding: 6, marginBottom: 10, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          >
+            <option value={20}>4หุน</option>
+            <option value={24}>6หุน</option>
+            <option value={32}>1นิ้ว</option>
+            <option value={40}>1 1/4นิ้ว</option>
+            <option value={46}>1 1/2นิ้ว</option>
+            <option value={58}>2นิ้ว</option>
+            <option value={72.5}>2 1/2นิ้ว</option>
+            <option value={84.9}>3นิ้ว</option>
+            <option value={108.8}>4นิ้ว</option>
+            <option value={133.6}>5นิ้ว</option>
+            <option value={157.5}>6นิ้ว</option>
+          </select>
+
+          <label style={{ fontSize: 12 }}>ความยาว (เมตร)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.L_m ?? ""}
+            onChange={(e) => updateData("L_m", num(e.target.value, 0))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="pvc-L_m"
+            ref={bindFieldRef("pvc-L_m")}
+            style={{ width: "100%", padding: 6, marginBottom: 10, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+
+          <label style={{ fontSize: 12 }}>ค่าจำเพาะ (C)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.C ?? ""}
+            onChange={(e) => updateData("C", num(e.target.value, 150))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="pvc-C"
+            ref={bindFieldRef("pvc-C")}
+            style={{ width: "100%", padding: 6, marginBottom: 14, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+        </>
+      )}
+
+      {/* ===== PE Pipe (pipePE) ===== */}
+      {node.data.kind === "pipePE" && (
+        <>
+          <label style={{ fontSize: 12 }}>ขนาดท่อ (mm)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.pipe_mm ?? ""}
+            onChange={(e) => updateData("pipe_mm", num(e.target.value, 20))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="pe-pipe_mm"
+            ref={bindFieldRef("pe-pipe_mm")}
+            style={{ width: "100%", padding: 6, marginBottom: 10, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+
+          <label style={{ fontSize: 12 }}>ความยาว (เมตร)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.L_m ?? ""}
+            onChange={(e) => updateData("L_m", num(e.target.value, 0))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="pe-L_m"
+            ref={bindFieldRef("pe-L_m")}
+            style={{ width: "100%", padding: 6, marginBottom: 10, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+
+          <label style={{ fontSize: 12 }}>ค่าจำเพาะ (C)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.C ?? ""}
+            onChange={(e) => updateData("C", num(e.target.value, 140))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="pe-C"
+            ref={bindFieldRef("pe-C")}
+            style={{ width: "100%", padding: 6, marginBottom: 14, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+        </>
+      )}
+
+      {node.data.kind === 'inject' && (
+        <div style={{ fontSize: 12, background: '#f8fafc', padding: 8, borderRadius: 6, border: '1px solid #e5e7eb', marginTop: 6 }}>
+          <div><strong>topic</strong></div>
+          <input
+            type="text"
+            value={node.data.topic ?? ''}
+            onChange={(e) => updateData('topic', e.target.value)}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="inject-topic"
+            ref={bindFieldRef('inject-topic')}
+            style={{ width: '100%', padding: 6, marginBottom: 8, border: '1px solid #e5e7eb', borderRadius: 8 }}
+          />
+          <div><strong>payload</strong></div>
+          <input
+            type="text"
+            value={node.data.payload ?? ''}
+            onChange={(e) => updateData('payload', e.target.value)}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="inject-payload"
+            ref={bindFieldRef('inject-payload')}
+            style={{ width: '100%', padding: 6, border: '1px solid #e5e7eb', borderRadius: 8 }}
+          />
+        </div>
+      )}
+
+      {node.data.kind === "HL" && (
+        <>
+          <label style={{ fontSize: 12 }}>Diff_rate (%)</label>
+          <input
+            type="number"
+            step="any"
+            value={node.data.diff_rate ?? ""}
+            onChange={(e) => updateData("diff_rate", num(e.target.value, 0))}
+            onPointerDownCapture={stopAll}
+            onKeyDown={stopAll}
+            onWheel={stopAll}
+            onFocusCapture={onFocusCaptureField}
+            onInput={onInputCaptureField}
+            data-fid="h0-diff_rate"
+            ref={bindFieldRef("h0-diff_rate")}
+            style={{ width: "100%", padding: 6, marginBottom: 14, border: "1px solid #e5e7eb", borderRadius: 8 }}
+          />
+        </>
+      )}
+
+      <pre style={{ fontSize: 12, background: '#f1f5f9', padding: 8, borderRadius: 6, overflowX: 'auto', marginTop: 8 }}>
+        {JSON.stringify(node.data, null, 2)}
+      </pre>
+    </div>
+  );
+}
+
+const Badge = ({ label, value, unit, title }) => (
+  <div
+    title={title || `${label} ${value} ${unit || ""}`}
+    style={{
+      fontSize: 12,
+      lineHeight: 1,
+      padding: "3px 6px",
+      border: "1px solid #e2e8f0",
+      borderRadius: 8,
+      background: "#ffffff",
+      display: "inline-flex",
+      gap: 6,
+      alignItems: "baseline",
+      boxShadow: "0 1px 0 rgba(0,0,0,0.03)",
+    }}
+  >
+    <span style={{ opacity: 0.7 }}>{label}</span>
+    <strong style={{ fontWeight: 800 }}>{value}</strong>
+    {unit ? <span style={{ opacity: 0.7 }}>{unit}</span> : null}
+  </div>
+);
+
+// --- Hydraulics helpers for pipePVC (SI units) ---
+const toNumber = (v, def = 0) => {
+  const x = Number(v);
+  return Number.isFinite(x) ? x : def;
+};
+
+/** รวมอัตราการไหล L/h จากทุกเอาต์พุตของท่อ (out + connectors) แบบปลอดลูป */
+function sumDownstreamFlowLph(pipeNode, nodes, edges, visited = new Set()) {
+  if (!pipeNode?.data) return 0;
+
+  // กันการวนลูป เช่น วนกลับมาหาท่อเดิม
+  if (visited.has(pipeNode.id)) return 0;
+  visited.add(pipeNode.id);
+
+  const nodesMap = new Map(nodes.map(n => [n.id, n]));
+
+  // 1) รวมทุกแหล่งเอาต์พุตของท่อ: handle 'out' + คอนเน็กเตอร์บน/ล่าง
+  const connectorIds = Array.isArray(pipeNode.data.connectors)
+    ? pipeNode.data.connectors.map(c => c.id)
+    : [];
+  const allSourceHandles = ['out', ...connectorIds];
+
+  let total = 0;
+
+  for (const h of allSourceHandles) {
+    // หา edge ที่ปลายทางออกจาก handle นี้
+    // const outEdges = edges.filter(e => e.source === pipeNode.id && e.sourceHandle === h);
+    const outEdges = edges.filter(e => e.source === pipeNode.id && (e.sourceHandle === h || (h === 'out' && !e.sourceHandle)));
+
+
+    for (const e of outEdges) {
+      const tgt = nodesMap.get(e.target);
+      if (!tgt) continue;
+
+      const kind = String(tgt.data?.kind || tgt.type || '').toLowerCase();
+
+      // 2) ถ้าเป็นท่ออีกเส้น → คำนวณแบบต่อท่อ (recursive)
+      if (kind === 'pipepvc') {
+        total += sumDownstreamFlowLph(tgt, nodes, edges, visited);
+        continue;
+      }
+
+      // 3) มิฉะนั้น ถ้ามี flow_lph ที่ใช้การได้ → ใช้ตรง ๆ
+      const q = num(tgt?.data?.flow_lph, NaN);
+      if (Number.isFinite(q)) total += q;
+    }
+  }
+
+  // ออกจากท่อนี้แล้ว เอาออกจาก visited เพื่อไม่ล็อกทิ้ง (ป้องกัน side recursion)
+  visited.delete(pipeNode.id);
+  return total;
+}
+
+/** Compute velocity (m/s) and Hazen–Williams head loss hf (m) for given segment */
+function computePipeHydraulics({ flow_lph, pipe_mm, L_m, C }) {
+  const d_m = toNumber(pipe_mm, 0) / 1000;     // mm -> m
+  const L   = Math.max(0, toNumber(L_m, 0));   // m
+  const Cw  = Math.max(1, toNumber(C, 140));   // Hazen–Williams, default PVC ~ 140
+  const Q_m3s = Math.max(0, toNumber(flow_lph, 0)) / (1000 * 3600); // L/h -> m³/s
+
+  // velocity v = Q / A
+  const A = d_m > 0 ? Math.PI * (d_m * d_m) / 4 : 0;
+  const v_ms = (A > 0 ? Q_m3s / A : 0);
+
+  // Hazen–Williams (SI): hf (m) for length L
+  // hf = 10.67 * L * Q^1.852 / (C^1.852 * d^4.87)
+  let hf_m = 0;
+  if (L > 0 && d_m > 0 && Cw > 0 && Q_m3s > 0) {
+    // hf_m = 10.67 * (Q_m3s ** 1.852) / ((Cw ** 1.852) * (d_m ** 4.87));
+    hf_m = 10.67 * L * (Q_m3s ** 1.852) / ((Cw ** 1.852) * (d_m ** 4.87));
+  }
+
+  return { v_ms, hf_m, Q_m3s };
+}
+
+// ---------- Edge payload helpers ----------
+const buildPipePayload = (node) => {
+  const toNumber = (v, d = 0) => (Number.isFinite(+v) ? +v : d);
+
+  return {
+    kind: "pipePVC",
+    nodeId: node.id,
+    Q_Lph:      toNumber(node?.data?.flow_lph, 0),
+    pipe_mm:    toNumber(node?.data?.pipe_mm, 0),
+    L_m:        toNumber(node?.data?.L_m, 0),
+    v_mps:      toNumber(node?.data?._calc?.v_ms, 0),
+    hf_m:       toNumber(node?.data?._calc?.hf_m, 0),
+    updatedAt:  new Date().toISOString(),
+  };
+};
+
+// label ที่สั้นพอสำหรับ edge (เลี่ยง label ยาว)
+const labelForPayload = (p) =>
+  `Q=${p.Q_Lph} L/h | Ø=${p.pipe_mm} mm | L=${p.L_m} m | v=${p.v_mps.toFixed?.(3) ?? p.v_mps} m/s | hf=${p.hf_m.toFixed?.(2) ?? p.hf_m} m`;
+
+// เปรียบเทียบแบบตื้น ๆ กัน setEdges ซ้ำโดยไม่จำเป็น
+const shallowSamePayload = (a, b) => {
+  if (!a || !b) return false;
+  const eps = 1e-9;
+  const same =
+    a.kind === b.kind &&
+    a.nodeId === b.nodeId &&
+    a.pipe_mm === b.pipe_mm &&
+    a.L_m === b.L_m &&
+    a.Q_Lph === b.Q_Lph &&
+    Math.abs((a.v_mps ?? 0) - (b.v_mps ?? 0)) < eps &&
+    Math.abs((a.hf_m ?? 0) - (b.hf_m ?? 0)) < eps;
+  return same;
+};
+
+/********************************* App ***************************************/
+export default function App() {
+  const [nodes, setNodes, onNodesChange] = useNodesState([]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+  const [rfInstance, setRfInstance] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
+  const [debugLog, setDebugLog] = useState([]);
+  const [selectedEdge, setSelectedEdge] = useState(null);
+  const [prettyJSON, setPrettyJSON] = useState(true);
+  
+
+
+  
+  // === Resizable split (Debug top / Properties bottom) ===
+  const rightColRef = useRef(null);
+  const [split, setSplit] = useState(0.5); // 0..1 → proportion for Debug (top)
+  const isDraggingSplit = useRef(false);
+
+  const onSplitMouseDown = useCallback((e) => {
+    e.preventDefault();
+    isDraggingSplit.current = true;
+  }, []);
+
+  useEffect(() => {
+    const onMove = (e) => {
+      if (!isDraggingSplit.current) return;
+      const rect = rightColRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const y = e.clientY - rect.top;
+      const next = Math.min(0.85, Math.max(0.15, y / rect.height));
+      setSplit(next);
+    };
+    const onUp = () => {
+      isDraggingSplit.current = false;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+useEffect(() => {
+  setNodes(prev => {
+    let changedAny = false;
+    const eps = 1e-6;
+
+    // ใช้ร่วมกันทั้ง pipePVC และ HL
+    const nodesMap = new Map(prev.map(n => [n.id, n]));
+
+    const next = prev.map(n => {
+      const kind = String(n?.data?.kind || "").toLowerCase();
+
+      /* ===== A) pipePVC: รวม Q และคำนวณไฮดรอลิก + F_i, H_mj, delta_Hsp ===== */
+      if (kind === "pipepvc") {
+        // --- หาอินพุตฝั่ง upstream ผ่าน handle 'in' (หรือไม่ได้ระบุ) ---
+        const inEdge = edges.find(e =>
+          e.target === n.id && (e.targetHandle === "in" || !e.targetHandle)
+        );
+        const src = inEdge ? nodesMap.get(inEdge.source) : null;
+        const src_delta_Hsp = num(src?.data?.delta_Hsp, 0); // สะสมมาจาก upstream เท่านั้น
+
+        // 1) รวม Q จาก downstream (รวม out + connectors แล้ว)
+        const total_flow_lph = sumDownstreamFlowLph(n, prev, edges);
+
+        // 2) พารามิเตอร์ท่อ
+        const pipe_mm = num(n.data.pipe_mm, 0);
+        const L_m     = num(n.data.L_m, 0);
+        const C       = num(n.data.C, 140);
+
+        // 3) คำนวณ v และ hf (hf_m = head loss ตลอด L_m)
+        const { v_ms, hf_m } = computePipeHydraulics({
+          flow_lph: total_flow_lph,
+          pipe_mm, L_m, C,
+        });
+
+        // 3.1) นับ N = จำนวน "connector edges" ที่ออกจากท่อนี้ (ไม่รวม handle 'out')
+        const connectorIds = Array.isArray(n.data.connectors)
+          ? n.data.connectors.map(c => c.id)
+          : [];
+        const connectorOutEdges = edges.filter(
+          e => e.source === n.id && connectorIds.includes(e.sourceHandle)
+        );
+        const connectedConnectorIds = new Set(connectorOutEdges.map(e => e.sourceHandle));
+        const N = connectedConnectorIds.size;
+
+        // 3.2) Christiansen factor และ H_mj
+        const F_i  = N > 0 ? (0.33 + 0.5 / N + 0.17 / (N * N)) : 0;
+        const H_mj = F_i * hf_m;
+
+        // 3.3) สะสมจาก upstream เท่านั้น (ตัดลูปฟีดแบ็กลง)
+        const new_delta_Hsp = src_delta_Hsp + H_mj;
+
+        // 4) เขียนกลับเมื่อค่าเปลี่ยน
+        const prev_flow_lph   = num(n.data.flow_lph, -1);
+        const prev_v          = num(n.data._calc?.v_ms, -1);
+        const prev_hf         = num(n.data._calc?.hf_m, -1);
+        const prev_Fi         = num(n.data.F_i, -1);
+        const prev_H_mj       = num(n.data.H_mj, -1);
+        const prev_delta_Hsp  = num(n.data.delta_Hsp, -1);
+
+        const changed =
+          Math.abs(prev_flow_lph - total_flow_lph) > eps ||
+          Math.abs(prev_v - v_ms) > eps ||
+          Math.abs(prev_hf - hf_m) > eps ||
+          Math.abs(prev_Fi - F_i) > eps ||
+          Math.abs(prev_H_mj - H_mj) > eps ||
+          Math.abs(prev_delta_Hsp - new_delta_Hsp) > eps;
+
+        if (!changed) return n;
+
+        changedAny = true;
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            flow_lph: total_flow_lph,
+            F_i,
+            H_mj,
+            delta_Hsp: new_delta_Hsp,
+            _calc: { v_ms, hf_m, flow_lpm: total_flow_lph / 60 },
+          },
+        };
+      }
+
+      /* ===== B) HL: อัปเดต H0 = pressure_bar(source) × (1 + diff_rate) ===== */
+      if (kind === "hl") {
+        // หาเส้นที่ "เข้ามา" (target = n.id) ผ่าน handle 'in' หรือไม่ได้ระบุ
+        const inEdge = edges.find(e =>
+          e.target === n.id && (e.targetHandle === "in" || !e.targetHandle)
+        );
+        const src = inEdge ? nodesMap.get(inEdge.source) : null;
+
+        const srcP = num(src?.data?.pressure_bar, 0);       // แรงดันของโหนดต้นทาง (bar)
+        const diff_rate = num(n.data.diff_rate, 0) / 100.0; // ค่าใน Properties (เป็น %)
+        // const newH0  = 10.0 * srcP * (1 + diff_rate);       // 1 bar ≈ 10.197 m.wc (คุณใช้ 10.00 อยู่)
+        const newH0  = 10.0 * srcP * diff_rate;
+        const new_Hsp = num(src?.data?.delta_Hsp);
+
+        const prevH0   = num(n.data.H0, -1);
+        const prev_Hsp = num(n.data.Hsp, -1);
+
+        const changed =
+          Math.abs(prevH0 - newH0) > eps ||
+          Math.abs(prev_Hsp - new_Hsp) > eps;
+
+        if (!changed) return n;
+
+        changedAny = true;
+        return { ...n, data: { ...n.data, H0: newH0, Hsp: new_Hsp } };
+      }
+
+      /* ===== C) Sprinkler 360: ส่งต่อ Hsp/δHsp และตั้ง H0 ตาม pressure_bar ===== */
+      if (kind === "sprinkler360") {
+        // หาเส้นที่ "เข้ามา" (target = n.id) ผ่าน handle 'in' หรือไม่ได้ระบุ
+        const inEdge = edges.find(e =>
+          e.target === n.id && (e.targetHandle === "in" || !e.targetHandle)
+        );
+        const src = inEdge ? nodesMap.get(inEdge.source) : null;
+
+        const src_delta_Hsp = num(src?.data?.delta_Hsp, 0);
+        const newH0 = 10.00 * n.data.pressure_bar;
+
+        const prevH0         = num(n.data.H0, -1);
+        const prev_Hsp       = num(n.data.Hsp, -1);
+        const prev_delta_Hsp = num(n.data.delta_Hsp, -1);
+
+        const changed =
+          Math.abs(prevH0 - newH0) > eps ||
+          Math.abs(prev_Hsp - src_delta_Hsp) > eps ||
+          Math.abs(prev_delta_Hsp - src_delta_Hsp) > eps;
+
+        if (!changed) return n;
+
+        changedAny = true;
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            H0: newH0,
+            Hsp: src_delta_Hsp,
+            delta_Hsp: src_delta_Hsp
+          }
+        };
+      }
+
+      return n; // โหนดชนิดอื่นไม่เปลี่ยน
+    });
+
+    return changedAny ? next : prev;
+  });
+}, [nodes, edges, setNodes]);
+
+
+  useEffect(() => {
+    setEdges((prev) => {
+      if (!Array.isArray(prev) || !Array.isArray(nodes)) return prev;
+
+      const nodesMap = new Map(nodes.map((n) => [n.id, n]));
+      let changed = false;
+
+      const next = prev.map((e) => {
+        const src = nodesMap.get(e.source);
+        // สนใจเฉพาะ edge ที่ออกจาก pipePVC และจาก handle 'out'
+        if (!src || src?.data?.kind !== "pipePVC" || (e.sourceHandle && e.sourceHandle !== "out")) {
+          return e;
+        }
+
+        const payload = buildPipePayload(src);
+        if (shallowSamePayload(e.data?.payload, payload)) return e;
+
+        const newEdge = {
+          ...e,
+          data: { ...(e.data || {}), payload },
+          // ทำ label ให้เห็นค่าแบบสั้น (จะโชว์บนเส้น)
+        //   label: labelForPayload(payload),
+        };
+        changed = true;
+
+        // ตัวเลือก: ถ้าคุณอยากส่งต่อไปยังระบบภายนอก (เช่น MQTT/REST) ก็ทำตรงนี้ได้
+        // if (typeof window?.onEdgePayload === "function") {
+        //   window.onEdgePayload({ edgeId: e.id, payload });
+        // }
+
+        return newEdge;
+      });
+
+      return changed ? next : prev;
+    });
+  }, [nodes, setEdges]);
+
+//   const addLog = (msg) => setDebugLog((logs) => [...logs.slice(-49), `[${new Date().toLocaleTimeString()}] ${msg}`]);
+// เก็บเป็นอ็อบเจ็กต์ที่มี timestamp + entry (entry อาจเป็น string หรือ object)
+ // เก็บเป็นอ็อบเจ็กต์ (entry อาจเป็น string หรือ object) พร้อม timestamp
+    const addLog = (entry) => {
+    const item = { ts: Date.now(), entry };
+    setDebugLog((logs) => [...logs.slice(-49), item]);
+    };
+
+
+  const onConnect = useCallback((p) => {
+    setEdges((eds) => addEdge(p, eds));
+    addLog(`Connected ${p.source} → ${p.target}`);
+  }, [setEdges]);
+
+  // Edge selection / delete on double click
+  const clickTimeout = useRef(null);
+  const onEdgeClick = useCallback((event, edge) => {
+    event.stopPropagation();
+    if (clickTimeout.current) {
+      clearTimeout(clickTimeout.current);
+      clickTimeout.current = null;
+      setEdges((eds) => eds.filter((e) => e.id !== edge.id));
+      addLog(`Deleted edge: ${edge.id}`);
+      setSelectedEdge(null);
+    } else {
+      clickTimeout.current = setTimeout(() => {
+        setSelectedEdge(edge.id);
+        addLog(`Selected edge: ${edge.id}`);
+        clickTimeout.current = null;
+      }, 250);
+    }
+  }, [setEdges]);
+
+  const onDrop = useCallback((ev) => {
+    ev.preventDefault();
+    const data = ev.dataTransfer.getData("application/reactflow");
+    if (!data || !rfInstance) return;
+    const nodeData = JSON.parse(data);
+    const pos = rfInstance.screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
+    const base = DEFAULTS[nodeData.kind] ?? {};
+    const type = nodeData.kind === "debug" ? "debug" : (nodeData.kind === "inject" ? "inject" : "device");
+    const newNode = {
+        id: `${nodeData.kind}-${crypto.randomUUID().slice(0, 6)}`,
+        type: type,
+        position: pos,
+        data: {
+          ...base,        // DEFAULTS มาก่อน
+          ...nodeData,    // แล้วให้ค่าจาก palette ทับ
+          ...(nodeData.kind === "pipePVC" ? { connectors: [] } : {})
+          
+        },
+
+      };
+
+    setNodes((nds) => nds.concat(newNode));
+    addLog(`Added node: ${newNode.id}`);
+ }, [rfInstance, setNodes]);
+//  }, [rfInstance, setNodes, onInjectTrigger]);
+
+
+  const onDragOver = useCallback((ev) => {
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "move";
+  }, []);
+
+  const onNodeClick = useCallback((_, node) => {
+    setSelectedId(node.id);
+    addLog(`Selected node: ${node.id}`);
+  }, []);
+  const onPaneClick = () => setSelectedId(null);
+
+  const onNodeDoubleClick = useCallback((event, node) => {
+    event.stopPropagation();
+    const name = node?.data?.label || node.id;
+    if (!window.confirm(`คุณดับเบิ้ลคลิ๊กเมาส์ คุณต้องการลบโหนด "${name}" ใช่หรือไม่?.`)) {
+      addLog(`Deletion cancelled for node: ${node.id}`);
+      return;
+    }
+    setNodes((nds) => nds.filter((n) => n.id !== node.id));
+    setEdges((eds) => eds.filter((e) => e.source !== node.id && e.target !== node.id));
+    addLog(`Deleted node: ${node.id}`);
+    if (selectedId === node.id) setSelectedId(null);
+  }, [setNodes, setEdges, selectedId]);
+
+  // === Duplicate / Copy-Paste Support ===
+  const lastCopiedRef = useRef(null);
+  const duplicateNode = useCallback((sourceId, offset = { x: 40, y: 40 }) => {
+    const src = nodes.find((n) => n.id === sourceId);
+    if (!src) return;
+    const newId = `${(src.data?.kind || 'node')}-${crypto.randomUUID().slice(0, 6)}`;
+    const type = src.type;
+    const pos = { x: (src.position?.x ?? 0) + offset.x, y: (src.position?.y ?? 0) + offset.y };
+    const data = JSON.parse(JSON.stringify(src.data || {}));
+    setNodes((nds) => nds.concat({ ...src, id: newId, type, position: pos, data, selected: false }));
+    setSelectedId(newId);
+    addLog(`Duplicated node: ${src.id} → ${newId}`);
+  }, [nodes]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      const ctrl = e.ctrlKey || e.metaKey;
+      const key = (e.key || '').toLowerCase();
+      if (ctrl && key === 'd') {
+        e.preventDefault();
+        if (selectedId) duplicateNode(selectedId);
+      }
+      if (ctrl && key === 'c') {
+        if (selectedId) {
+          const src = nodes.find((n) => n.id === selectedId);
+          if (src) {
+            lastCopiedRef.current = {
+              kind: src.data?.kind,
+              type: src.type,
+              data: JSON.parse(JSON.stringify(src.data || {})),
+              position: src.position,
+            };
+            addLog(`Copied node: ${selectedId}`);
+          }
+        }
+      }
+      if (ctrl && key === 'v') {
+        const clip = lastCopiedRef.current;
+        if (clip) {
+          const base = nodes.find((n) => n.id === selectedId)?.position || clip.position || { x: 80, y: 80 };
+          const newId = `${(clip.kind || 'node')}-${crypto.randomUUID().slice(0, 6)}`;
+          const pos = { x: (base.x ?? 0) + 40, y: (base.y ?? 0) + 40 };
+          const data = JSON.parse(JSON.stringify(clip.data || {}));
+          const type = clip.type || (clip.kind === 'debug' ? 'debug' : 'device');
+          setNodes((nds) => nds.concat({ id: newId, type, position: pos, data }));
+          setSelectedId(newId);
+          addLog(`Pasted node: ${newId}`);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedId, nodes, duplicateNode]);
+
+  const clearLogs = useCallback(() => setDebugLog([]), []);
+
+  const styledEdges = edges.map((e) =>
+    e.id === selectedEdge
+      ? { ...e, style: { stroke: "#2563eb", strokeWidth: 3 } }
+      : { ...e, style: { stroke: "#94a3b8", strokeWidth: 1.5 } }
+  );
+
+  // === Trigger wiring: propagate topic/payload to targets ===
+ // ==== keep latest nodes/edges in refs, so callbacks can be stable ====
+ const nodesRef = useRef(nodes);
+ const edgesRef = useRef(edges);
+ useEffect(() => { nodesRef.current = nodes; }, [nodes]);
+ useEffect(() => { edgesRef.current = edges; }, [edges]);
+
+
+ // ใช้ refs ดึงค่าปัจจุบัน -> callback ไม่มี dependencies (identity คงตัว)
+ const onInjectTrigger = useCallback((nodeId, topic, payload) => {
+   setSelectedId(null);
+   const at = Date.now();
+   const edgesNow = edgesRef.current;
+   const nodesNow = nodesRef.current;
+   const targetIds = edgesNow.filter(e => e.source === nodeId).map(e => e.target);
+   const debugTargets = nodesNow
+     .filter(n => targetIds.includes(n.id) && ((n.data?.kind || n.type) === 'debug'))
+     .map(n => ({ id: n.id, label: n.data?.label ?? 'Debug', kind: n.data?.kind ?? (n.type || 'debug') }));
+
+   // อัปเดต nodes แบบ "pure" (ไม่มี side-effect ใน updater)
+   setNodes(nds => nds.map(n => {
+     if (n.id === nodeId) return { ...n, data: { ...n.data, lastSent: { topic, payload, at } } };
+     if (targetIds.includes(n.id)) return { ...n, data: { ...n.data, last: { topic, payload, at } } };
+     return n;
+   }));
+   // log เฉพาะ debug node (นอก updater)
+   debugTargets.forEach(info => addLog({ node: info, last: { topic, payload, at } }));
+ }, []);
+
+// === Add connector handler for pipePVC nodes ===
+const onAddConnector = useCallback((nodeId, side = "right", loc = "top") => {
+  // side: 'left' | 'right'
+  // loc:  'top' | 'bottom'  → ใช้กำหนดตำแหน่งสัมพัทธ์บนแกน Y
+  const y = loc === "top" ? 0.2 : 0.8;  // 20% จากบน หรือ 80% (ปรับได้)
+  setNodes(nds => nds.map(n => {
+    if (n.id !== nodeId) return n;
+    const curr = Array.isArray(n.data?.connectors) ? n.data.connectors : [];
+    const newId = `${side[0].toUpperCase()}${Math.random().toString(36).slice(-4)}`;
+    const next = curr.concat([{ id: newId, side, y }]);
+    return { ...n, data: { ...n.data, connectors: next } };
+  }));
+  addLog(`Added ${side}-${loc} connector on ${nodeId}`);
+}, [setNodes]);
+
+// === Add top/bottom connector for pipePVC with left→right progression ===
+const onAddConnectorTopBottom = useCallback((nodeId, pos = "top") => {
+  setNodes(nds =>
+    nds.map(n => {
+      if (n.id !== nodeId) return n;
+
+      const list = Array.isArray(n.data?.connectors) ? n.data.connectors : [];
+      const sameSide = list.filter(c => c.pos === pos);
+
+      // เคารพลิมิต
+      if (sameSide.length >= MAX_CONNECTORS_PER_SIDE) {
+        window.alert(`ถึงขีดจำกัด ${MAX_CONNECTORS_PER_SIDE} จุดบนด้าน ${pos} แล้ว`);
+        return n;
+      }
+
+      // เรียงจากซ้าย→ขวา: เริ่ม 8% ขยับทีละ 9% (10 จุด = ครอบคลุมถึง ~89%)
+      const base = 8, step = 9;
+      const xPct = Math.min(base + sameSide.length * step, 92);
+
+      const newId = `${pos[0].toUpperCase()}${Math.random().toString(36).slice(-4)}`;
+      const next = list.concat([{ id: newId, pos, x: xPct }]);
+
+      return { ...n, data: { ...n.data, connectors: next } };
+    })
+  );
+  addLog?.(`Added ${pos} connector on ${nodeId}`);
+}, [setNodes]);
+
+
+
+// === Remove last top/bottom connector for pipePVC (undo) ===
+const onRemoveConnectorTopBottom = useCallback((nodeId, pos = "top") => {
+  const edges = edgesRef.current; // ใช้ค่าปัจจุบันจาก ref ของคุณ
+
+    setNodes(nds => {
+      let removedHandleId = null;
+
+      const nextNodes = nds.map(n => {
+        if (n.id !== nodeId) return n;
+
+        const list = Array.isArray(n.data?.connectors) ? n.data.connectors : [];
+        let removeIdx = -1;
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (list[i].pos === pos) { removeIdx = i; break; }
+        }
+        if (removeIdx < 0) return n;
+
+        removedHandleId = list[removeIdx]?.id;
+
+        const hasEdge =
+          edges.some(e =>
+            (e.source === nodeId && e.sourceHandle === removedHandleId) ||
+            (e.target === nodeId && e.targetHandle === removedHandleId)
+          );
+
+        if (hasEdge) {
+          const ok = window.confirm("คอนเน็กเตอร์นี้มีสายเชื่อมอยู่ ต้องการลบพร้อมตัดการเชื่อมต่อหรือไม่?");
+          if (!ok) return n;
+        }
+
+        const nextList = list.slice(0, removeIdx).concat(list.slice(removeIdx + 1));
+        return { ...n, data: { ...n.data, connectors: nextList } };
+      });
+
+      // ถ้าลบ และมีสายผูกอยู่ → ตัดสายที่เกี่ยวข้องทิ้ง
+      if (removedHandleId) {
+      const filtered = edgesRef.current.filter(e =>
+          !(
+            (e.source === nodeId && e.sourceHandle === removedHandleId) ||
+            (e.target === nodeId && e.targetHandle === removedHandleId)
+          )
+        );
+        setEdges(filtered);
+        addLog?.(`Removed last ${pos} connector on ${nodeId}`);
+      }
+
+      return nextNodes;
+    });
+}, [setNodes, setEdges]);
+
+
+  // attach trigger handler into all inject nodes (so node can call back)
+ useEffect(() => {
+   // ติดตั้ง handler ให้เฉพาะ inject node ที่ "ยังไม่มี" onTrigger เท่านั้น
+   setNodes(nds => {
+     let changed = false;
+     const next = nds.map(n => {
+       if (n.data?.kind === 'inject' && !n.data.onTrigger) {
+         changed = true;
+         return { ...n, data: { ...n.data, onTrigger: onInjectTrigger } };
+       }
+       return n;
+     });
+     return changed ? next : nds;
+   });
+ }, [nodes.length, setNodes, onInjectTrigger]);
+
+// attach onAddConnector into all pipePVC nodes (if missing)
+useEffect(() => {
+  setNodes(nds => {
+    let changed = false;
+    const next = nds.map(n => {
+      if (n.data?.kind === 'pipePVC' && !n.data.onAddConnector) {
+        changed = true;
+        return { ...n, data: { ...n.data, onAddConnector } };
+      }
+      return n;
+    });
+    return changed ? next : nds;
+  });
+}, [nodes.length, setNodes, onAddConnector]);
+
+// attach onAddConnectorTopBottom into all pipePVC nodes (if missing)
+useEffect(() => {
+  setNodes(nds => {
+    let changed = false;
+    const next = nds.map(n => {
+      if (n.data?.kind === 'pipePVC' && !n.data.onAddConnectorTopBottom) {
+        changed = true;
+        return { ...n, data: { ...n.data, onAddConnectorTopBottom } };
+      }
+      return n;
+    });
+    return changed ? next : nds;
+  });
+}, [nodes.length, setNodes, onAddConnectorTopBottom]);
+
+useEffect(() => {
+  setNodes(nds => {
+    let changed = false;
+    const next = nds.map(n => {
+      if (n.data?.kind === "pipePVC") {
+        const d = { ...n.data };
+        if (!d.onAddConnectorTopBottom)    { d.onAddConnectorTopBottom    = onAddConnectorTopBottom;    changed = true; }
+        if (!d.onRemoveConnectorTopBottom) { d.onRemoveConnectorTopBottom = onRemoveConnectorTopBottom; changed = true; }
+        return changed ? { ...n, data: d } : n;
+      }
+      return n;
+    });
+    return changed ? next : nds;
+  });
+}, [nodes.length, setNodes, onAddConnectorTopBottom, onRemoveConnectorTopBottom]);
+
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedId) || null,
+    [nodes, selectedId]
+  );
+  
+  const nodeTypesMemo = useMemo(() => nodeTypes, []);
+
+  return (
+    <div style={{ display: "flex", height: "100vh", background: "#fafafa" }}>
+      <Sidebar />
+      <div style={{ flex: 1, position: "relative" }}>
+        <ReactFlowProvider>
+        <ReactFlow
+          nodes={nodes}
+          edges={styledEdges}
+          nodeTypes={nodeTypesMemo}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          onConnect={onConnect}
+          onDrop={onDrop}
+          onDragOver={onDragOver}
+          onInit={setRfInstance}
+          onNodeClick={onNodeClick}
+          onPaneClick={onPaneClick}
+          onNodeDoubleClick={onNodeDoubleClick}
+          onEdgeClick={onEdgeClick}
+          deleteKeyCode="Delete"
+          fitView
+          style={{ width: "100%", height: "100%" }}
+        >
+          <MiniMap />
+          <Controls />
+          <Background gap={16} />
+        </ReactFlow>
+        </ReactFlowProvider>
+      </div>
+      {/* Right column: split vertically into Debug (top) and Properties (bottom) */}
+      <div ref={rightColRef} style={{ width: 320, display: 'flex', flexDirection: 'column', borderLeft: '1px solid #e5e7eb', height: '100%' }}>
+        <div style={{ flexBasis: `${(split * 100).toFixed(1)}%`, minHeight: 80, overflow: 'hidden' }}>
+          <DebugPanel
+            debugLog={debugLog}
+            onClear={clearLogs}
+            prettyJSON={prettyJSON}
+            onTogglePretty={() => setPrettyJSON(p => !p)}
+          />
+
+        </div>
+        <div
+          onMouseDown={onSplitMouseDown}
+          style={{ height: 6, cursor: 'row-resize', background: '#e5e7eb', borderTop: '1px solid #e5e7eb', borderBottom: '1px solid #e5e7eb' }}
+          title="Drag to resize panels"
+        />
+        <div style={{ flexBasis: `${((1 - split) * 100).toFixed(1)}%`, minHeight: 80, overflow: 'hidden' }}>
+          <PropertiesPanel
+            node={selectedNode}
+            setNodes={setNodes}
+            debugLog={debugLog}
+            depsForFocus={[nodes, selectedId]}
+            duplicateNode={duplicateNode}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
